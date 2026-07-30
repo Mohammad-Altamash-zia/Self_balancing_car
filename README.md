@@ -4,6 +4,7 @@ A custom-built, two-wheel self-balancing robot powered by an Arduino Uno. This p
 
 ## Project Video
 
+https://www.linkedin.com/posts/mohammad-altamash-zia-398a9a301_robotics-arduino-engineering-ugcPost-7488622562852315136-sxwi/?utm_source=share&utm_medium=member_desktop&rcm=ACoAAE05pqQBWP28VEA7EOhHNlAFtzIjqFqSsP8
 
 ## Hardware Components
 * **Microcontroller:** Arduino Uno
