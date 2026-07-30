@@ -1,0 +1,226 @@
+#include <Wire.h>
+#include <SoftwareSerial.h> 
+
+// ==========================================
+// BLUETOOTH SETUP
+// ==========================================
+SoftwareSerial BT(10, 11); 
+
+// ==========================================
+// PIN DEFINITIONS
+// ==========================================
+#define LEFT_LPWM 3   
+#define LEFT_RPWM 5   
+#define RIGHT_LPWM 6  
+#define RIGHT_RPWM 9  
+
+// ==========================================
+// MPU6050 VARIABLES & ORIENTATION
+// ==========================================
+const int MPU_ADDR = 0x68;
+int16_t AcX, AcY, AcZ, GyY;
+float accelAngle, gyroRate;
+float currentAngle = 0;
+unsigned long prevTime;
+
+const int INVERT_AC_Z = -1;   
+const int INVERT_AC_X = -1;   
+const int INVERT_GY_Y = -1;   
+
+// ==========================================
+// PID & BALANCE SETTINGS
+// ==========================================
+float Kp = 15.0;  
+float Ki = 0.02;  
+float Kd = 0.25;  
+
+float baseTargetAngle = -1.0; // Your standing angle
+
+// ==========================================
+// BLUETOOTH DRIVING VARIABLES
+// ==========================================
+float currentTargetAngle = baseTargetAngle; 
+int turnSpeed = 0; 
+float leanAmount = 1.0; // REDUCED: Lean less to prevent runaway speed
+
+// Braking Variables
+unsigned long brakeTimer = 0;
+bool isBraking = false;
+char lastCommand = 'S';
+
+float error, prevError, sumError = 0; 
+float pidOutput;
+
+void setup() {
+  Serial.begin(115200); 
+  BT.begin(9600); 
+  
+  pinMode(LEFT_LPWM, OUTPUT);
+  pinMode(LEFT_RPWM, OUTPUT);
+  pinMode(RIGHT_LPWM, OUTPUT);
+  pinMode(RIGHT_RPWM, OUTPUT);
+  
+  driveMotors(0, 0, 0, 0);
+
+  Wire.begin();
+  Wire.setWireTimeout(3000, true); 
+  
+  bool mpuFound = false;
+  byte errorStatus;
+  while (!mpuFound) {
+    Wire.beginTransmission(MPU_ADDR);
+    errorStatus = Wire.endTransmission();
+    if (errorStatus == 0) {
+      mpuFound = true;
+      Serial.println("SUCCESS: MPU6050 securely connected!");
+    } else {
+      delay(2000); 
+    }
+  }
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B); 
+  Wire.write(0);    
+  Wire.endTransmission(true);
+
+  delay(3000);
+  prevTime = millis();
+}
+
+void loop() {
+  unsigned long currentTime = millis();
+  float dt = (currentTime - prevTime) / 1000.0;
+
+  // ==========================================
+  // BLUETOOTH CONTROL LISTENER WITH BRAKES
+  // ==========================================
+  if (BT.available()) {
+    char cmd = BT.read();
+    
+    // Only process valid commands to ignore noise
+    if (cmd == 'F' || cmd == 'B' || cmd == 'L' || cmd == 'R' || cmd == 'S') {
+      
+      if (cmd == 'F') {
+        currentTargetAngle = baseTargetAngle + leanAmount; 
+        turnSpeed = 0;
+        isBraking = false;
+      } 
+      else if (cmd == 'B') {
+        currentTargetAngle = baseTargetAngle - leanAmount; 
+        turnSpeed = 0;
+        isBraking = false;
+      } 
+      else if (cmd == 'L') {
+        turnSpeed = 25; // LOWERED: Safer turning speed
+      } 
+      else if (cmd == 'R') {
+        turnSpeed = -25;
+      } 
+      else if (cmd == 'S' && lastCommand != 'S') {
+        // We just let go of a button. Apply brakes!
+        if (lastCommand == 'F') {
+          // If we were going forward, lean BACKWARDS briefly
+          currentTargetAngle = baseTargetAngle - (leanAmount * 1.5);
+        } else if (lastCommand == 'B') {
+          // If we were going backwards, lean FORWARD briefly
+          currentTargetAngle = baseTargetAngle + (leanAmount * 1.5);
+        }
+        
+        turnSpeed = 0;
+        isBraking = true;
+        brakeTimer = currentTime; // Start the brake timer
+      }
+      
+      if (cmd != 'S') {
+        lastCommand = cmd; // Remember what we were doing
+      }
+    }
+  }
+
+  // Release the brakes after 300 milliseconds
+  if (isBraking && (currentTime - brakeTimer > 300)) {
+    currentTargetAngle = baseTargetAngle; // Go back to standing perfectly still
+    isBraking = false;
+    lastCommand = 'S';
+  }
+
+  // ==========================================
+  // PID & SENSOR MATH
+  // ==========================================
+  if (dt >= 0.01) { 
+    readMPU();
+    
+    accelAngle = atan2(AcX, AcZ) * 180 / PI;
+    gyroRate = GyY / 131.0; 
+    currentAngle = 0.993 * (currentAngle + gyroRate * dt) + 0.007 * accelAngle;
+    
+    error = currentAngle - currentTargetAngle;
+    
+    if (abs(error) > 0.5) {
+      sumError += error * dt;
+    } else {
+      sumError *= 0.9; 
+    }
+    
+    if(sumError > 50) sumError = 50;
+    if(sumError < -50) sumError = -50;
+    
+    float dError = (error - prevError) / dt; 
+    
+    pidOutput = (Kp * error) + (Ki * sumError) + (Kd * dError);
+    prevError = error;
+    
+    // --- SAFE MOTOR DRIVE LOGIC ---
+    // We must leave room for the turnSpeed, so we cap the forward speed at 220 instead of 255
+    int motorPWM = abs(pidOutput);
+    if(motorPWM > 220) motorPWM = 220; 
+    
+    if (abs(currentAngle) > 45) {
+      motorPWM = 0;
+      sumError = 0; 
+      turnSpeed = 0;
+    }
+    
+    // Apply Turning Offsets safely
+    int leftPWM = constrain(motorPWM + turnSpeed, 0, 255);
+    int rightPWM = constrain(motorPWM - turnSpeed, 0, 255);
+    
+    if (motorPWM == 0) {
+       leftPWM = 0;
+       rightPWM = 0;
+    }
+    
+    if (pidOutput > 0) {
+      driveMotors(0, leftPWM, 0, rightPWM); 
+    } else {
+      driveMotors(leftPWM, 0, rightPWM, 0); 
+    }
+    
+    Wire.clearWireTimeoutFlag();
+    prevTime = currentTime;
+  }
+}
+
+void readMPU() {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B); 
+  Wire.endTransmission(false);
+  
+  uint8_t numBytes = Wire.requestFrom(MPU_ADDR, 14, true);
+  if (numBytes == 14) {
+    AcX = (Wire.read() << 8 | Wire.read()) * INVERT_AC_X; 
+    AcY = (Wire.read() << 8 | Wire.read());               
+    AcZ = (Wire.read() << 8 | Wire.read()) * INVERT_AC_Z; 
+    Wire.read(); Wire.read(); 
+    Wire.read(); Wire.read(); 
+    GyY = (Wire.read() << 8 | Wire.read()) * INVERT_GY_Y; 
+    Wire.read(); Wire.read(); 
+  }
+}
+
+void driveMotors(int leftFwd, int leftRev, int rightFwd, int rightRev) {
+  analogWrite(LEFT_LPWM, leftFwd);
+  analogWrite(LEFT_RPWM, leftRev);
+  analogWrite(RIGHT_LPWM, rightFwd);
+  analogWrite(RIGHT_RPWM, rightRev);
+}
